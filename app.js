@@ -36,6 +36,7 @@ let exams = [...DEFAULT_EXAMS];
 let userAnswers = Array(45).fill(null);
 let activeQuestion = 1;
 let chartInstance = null;
+let trendChartInstance = null;
 let cachedSubmissions = [];
 
 // DOM 요소 참조
@@ -376,6 +377,9 @@ async function loadAdminSubmissions() {
     .join(", ");
   document.getElementById("adm-top-wrong").textContent = top3 || "데이터 없음";
 
+  // 학생별 성적 추이 드롭다운 갱신
+  populateStudentTrendDropdown(list);
+
   // 테이블 렌더링
   const tbody = document.getElementById("admin-submissions-body");
   tbody.innerHTML = list
@@ -383,7 +387,11 @@ async function loadAdminSubmissions() {
       (s, idx) => `
     <tr class="hover:bg-blue-50/50">
       <td class="px-4 py-3 text-slate-500">${s.createdAtText || "-"}</td>
-      <td class="px-4 py-3 font-bold text-slate-900">${s.studentName}</td>
+      <td class="px-4 py-3">
+        <button type="button" data-name="${s.studentName}" class="select-trend-student font-bold text-blue-800 hover:underline text-left">
+          ${s.studentName}
+        </button>
+      </td>
       <td class="px-4 py-3">${s.studentSchool}</td>
       <td class="px-4 py-3">${s.examTitle}</td>
       <td class="px-4 py-3 font-semibold">${s.rawScore}/${s.maxScore}</td>
@@ -397,6 +405,17 @@ async function loadAdminSubmissions() {
     </tr>`
     )
     .join("");
+
+  // 학생 이름 클릭 시 추이 분석으로 바로 이동
+  document.querySelectorAll(".select-trend-student").forEach((btn) => {
+    btn.onclick = () => {
+      const name = btn.dataset.name;
+      const selectEl = document.getElementById("trend-student-select");
+      selectEl.value = name;
+      renderStudentTrend(name);
+      document.getElementById("student-trend-section").scrollIntoView({ behavior: "smooth" });
+    };
+  });
 
   // 개별 리포트 열기 이벤트
   document.querySelectorAll(".view-rep-btn").forEach((btn) => {
@@ -415,6 +434,165 @@ async function loadAdminSubmissions() {
       await deleteDoc(doc(db, "mock_submissions", btn.dataset.doc));
       await loadAdminSubmissions();
     };
+  });
+}
+
+// ==================== 학생별 성적 추이 분석 로직 ====================
+function populateStudentTrendDropdown(list) {
+  const selectEl = document.getElementById("trend-student-select");
+  const trendContent = document.getElementById("trend-content");
+  const emptyMsg = document.getElementById("trend-empty-msg");
+
+  if (!list || list.length === 0) {
+    selectEl.innerHTML = `<option value="">데이터 없음</option>`;
+    trendContent.classList.add("hidden");
+    emptyMsg.classList.remove("hidden");
+    return;
+  }
+
+  // 학생별 응시 횟수 집계
+  const countMap = {};
+  list.forEach((s) => {
+    const name = (s.studentName || "미입력 학생").trim();
+    countMap[name] = (countMap[name] || 0) + 1;
+  });
+
+  const uniqueNames = Object.keys(countMap).sort((a, b) => a.localeCompare(b, "ko"));
+  const prevSelected = selectEl.value;
+
+  selectEl.innerHTML = uniqueNames
+    .map((name) => `<option value="${name}">${name} (${countMap[name]}회 응시)</option>`)
+    .join("");
+
+  const targetName = uniqueNames.includes(prevSelected) ? prevSelected : uniqueNames[0];
+  selectEl.value = targetName;
+  renderStudentTrend(targetName);
+}
+
+function renderStudentTrend(studentName) {
+  const trendContent = document.getElementById("trend-content");
+  const emptyMsg = document.getElementById("trend-empty-msg");
+
+  // 최신순 배열(cachedSubmissions)에서 해당 학생 기록만 추출 후 과거 -> 최신(시간순) 정렬
+  const records = cachedSubmissions
+    .filter((s) => (s.studentName || "미입력 학생").trim() === studentName)
+    .slice()
+    .reverse();
+
+  if (records.length === 0) {
+    trendContent.classList.add("hidden");
+    emptyMsg.classList.remove("hidden");
+    return;
+  }
+
+  emptyMsg.classList.add("hidden");
+  trendContent.classList.remove("hidden");
+
+  // 1. 요약 지표 계산
+  const totalCount = records.length;
+  const avgScore = Math.round(records.reduce((sum, r) => sum + r.convScore, 0) / totalCount);
+  const maxScore = Math.max(...records.map((r) => r.convScore));
+  const latest = records[records.length - 1];
+  const prev = records.length >= 2 ? records[records.length - 2] : null;
+
+  let diffHtml = `<span class="text-slate-900">최고 ${maxScore}점</span>`;
+  if (prev) {
+    const diff = latest.convScore - prev.convScore;
+    if (diff > 0) {
+      diffHtml += ` <span class="text-xs font-bold text-blue-700 bg-blue-100 px-1.5 py-0.5 rounded ml-1">▲ +${diff}점</span>`;
+    } else if (diff < 0) {
+      diffHtml += ` <span class="text-xs font-bold text-rose-600 bg-rose-100 px-1.5 py-0.5 rounded ml-1">▼ ${diff}점</span>`;
+    } else {
+      diffHtml += ` <span class="text-xs font-bold text-slate-600 bg-slate-200 px-1.5 py-0.5 rounded ml-1">- 0점</span>`;
+    }
+  } else {
+    diffHtml += ` <span class="text-xs text-slate-400 font-medium ml-1">(첫 응시)</span>`;
+  }
+
+  // 누적 오답 유형 집계
+  const weakTypeCount = {};
+  records.forEach((r) => {
+    (r.wrongList || []).forEach((w) => {
+      weakTypeCount[w.type] = (weakTypeCount[w.type] || 0) + 1;
+    });
+  });
+  const topWeakEntry = Object.entries(weakTypeCount).sort((a, b) => b[1] - a[1])[0];
+  const cumulativeWeakText = topWeakEntry
+    ? `${topWeakEntry[0]} (누적 ${topWeakEntry[1]}문항 오답)`
+    : "오답 없음";
+
+  document.getElementById("trend-exam-count").textContent = `${totalCount}회`;
+  document.getElementById("trend-avg-score").textContent = `${avgScore}점`;
+  document.getElementById("trend-diff-score").innerHTML = diffHtml;
+  document.getElementById("trend-weak-type").textContent = cumulativeWeakText;
+
+  // 2. 회차별 이력 표 렌더링 (최신순 표시)
+  const historyBody = document.getElementById("trend-history-body");
+  historyBody.innerHTML = records
+    .slice()
+    .reverse()
+    .map(
+      (r) => `
+      <tr>
+        <td class="px-3 py-2">
+          <div class="font-bold text-slate-800 truncate max-w-[140px]" title="${r.examTitle}">${r.examTitle}</div>
+          <div class="text-[11px] text-slate-400">${r.createdAtText || "-"}</div>
+        </td>
+        <td class="px-3 py-2 font-black text-blue-700">${r.convScore}점</td>
+        <td class="px-3 py-2 font-bold">${r.estGrade}등급</td>
+        <td class="px-3 py-2 text-rose-600 font-semibold">${r.weakTopText}</td>
+      </tr>`
+    )
+    .join("");
+
+  // 3. 성적 추이 꺾은선 그래프 렌더링
+  const labels = records.map((r, i) => {
+    const shortTitle = r.examTitle.length > 12 ? r.examTitle.slice(0, 12) + "…" : r.examTitle;
+    return `${i + 1}회 (${shortTitle})`;
+  });
+  const convScores = records.map((r) => r.convScore);
+  const pt3Accs = records.map((r) => r.pt3Acc ?? 0);
+
+  const ctx = document.getElementById("student-trend-chart").getContext("2d");
+  if (trendChartInstance) trendChartInstance.destroy();
+  trendChartInstance = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        {
+          label: "100점 환산 점수",
+          data: convScores,
+          borderColor: "#1d4ed8",
+          backgroundColor: "rgba(29, 78, 216, 0.12)",
+          borderWidth: 3,
+          pointRadius: 5,
+          pointBackgroundColor: "#1e3a8a",
+          fill: true,
+          tension: 0.25
+        },
+        {
+          label: "3점 고난도 정답률(%)",
+          data: pt3Accs,
+          borderColor: "#e11d48",
+          backgroundColor: "transparent",
+          borderWidth: 2,
+          borderDash: [5, 5],
+          pointRadius: 4,
+          pointBackgroundColor: "#e11d48",
+          tension: 0.25
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      scales: {
+        y: { min: 0, max: 100 }
+      },
+      plugins: {
+        legend: { position: "top" }
+      }
+    }
   });
 }
 
@@ -503,6 +681,9 @@ function bindEvents() {
   document.getElementById("refresh-admin-btn").onclick = loadAdminSubmissions;
   document.getElementById("save-new-exam-btn").onclick = saveNewExam;
   document.getElementById("export-csv-btn").onclick = exportCSV;
+  document.getElementById("trend-student-select").onchange = (e) => {
+    renderStudentTrend(e.target.value);
+  };
 }
 
 init();
