@@ -1,0 +1,508 @@
+// app.js
+import { db, ADMIN_PASSWORD } from "./firebase-config.js";
+import {
+  collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, serverTimestamp
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+// 수능/모의고사 표준 문항 유형 매핑 (1~45번)
+function getQuestionType(num) {
+  if (num <= 17) return "듣기/말하기";
+  if (num >= 18 && num <= 24) return "대의파악(목적·주제·제목)";
+  if (num >= 25 && num <= 28) return "내용일치/실용문";
+  if (num === 29) return "어법";
+  if (num === 30) return "어휘";
+  if (num >= 31 && num <= 34) return "빈칸추론";
+  if (num === 35) return "무관한 문장";
+  if (num >= 36 && num <= 37) return "글의 순서";
+  if (num >= 38 && num <= 39) return "문장 삽입";
+  if (num === 40) return "요약문 완성";
+  return "장문독해(41~45)";
+}
+
+// 기본 내장 시험지 데이터
+const DEFAULT_EXAMS = [
+  {
+    id: "default-2026-06",
+    title: "2026학년도 6월 모의평가 영어 영역 (기본 샘플)",
+    answers: [
+      3,4,1,2,5, 3,2,4,1,5, 2,3,4,1,2, 5,3, 1,2,4, 5,3,2,1,4, 3,5,4,2,3,
+      1,4,2,5,3, 2,4,5,3,1, 2,4,3,5,1
+    ],
+    threePoints: [3, 12, 16, 21, 29, 32, 33, 34, 37, 39]
+  }
+];
+
+let exams = [...DEFAULT_EXAMS];
+let userAnswers = Array(45).fill(null);
+let activeQuestion = 1;
+let chartInstance = null;
+let cachedSubmissions = [];
+
+// DOM 요소 참조
+const omrGrid = document.getElementById("omr-grid");
+const examSelect = document.getElementById("exam-select");
+const modeSelect = document.getElementById("mode-select");
+const progressBadge = document.getElementById("marking-progress");
+
+// 초기화 실행
+async function init() {
+  await loadCustomExams();
+  renderExamSelect();
+  renderOMR();
+  bindEvents();
+}
+
+// Firestore에서 커스텀 시험지 불러오기
+async function loadCustomExams() {
+  if (!db) return;
+  try {
+    const snap = await getDocs(collection(db, "mock_exams"));
+    snap.forEach((d) => {
+      exams.push({ id: d.id, ...d.data() });
+    });
+  } catch (e) {
+    console.warn("시험지 로드 실패:", e);
+  }
+}
+
+function renderExamSelect() {
+  examSelect.innerHTML = exams
+    .map((ex, idx) => `<option value="${idx}">${ex.title}</option>`)
+    .join("");
+}
+
+// OMR 5열 그리드 렌더링
+function renderOMR() {
+  omrGrid.innerHTML = "";
+  const isReadingOnly = modeSelect.value === "reading";
+  const startNum = isReadingOnly ? 18 : 1;
+
+  for (let col = 0; col < 5; col++) {
+    const colDiv = document.createElement("div");
+    colDiv.className = "border border-slate-200 rounded-xl p-3 space-y-1.5 bg-slate-50/50";
+
+    for (let row = 1; row <= 9; row++) {
+      const qNum = col * 9 + row;
+      const disabled = qNum < startNum;
+      const rowDiv = document.createElement("div");
+      rowDiv.className = `omr-row flex items-center justify-between px-2 py-1 ${
+        qNum === activeQuestion && !disabled ? "active-row" : ""
+      } ${disabled ? "opacity-30 pointer-events-none" : ""}`;
+      rowDiv.dataset.q = qNum;
+
+      const numLabel = document.createElement("span");
+      numLabel.className = "text-xs font-extrabold text-slate-600 w-7";
+      numLabel.textContent = `${qNum}번`;
+
+      const bubblesDiv = document.createElement("div");
+      bubblesDiv.className = "flex gap-1";
+
+      for (let choice = 1; choice <= 5; choice++) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `omr-bubble ${userAnswers[qNum - 1] === choice ? "selected" : ""}`;
+        btn.textContent = choice;
+        btn.onclick = () => selectAnswer(qNum, choice);
+        bubblesDiv.appendChild(btn);
+      }
+
+      rowDiv.appendChild(numLabel);
+      rowDiv.appendChild(bubblesDiv);
+      colDiv.appendChild(rowDiv);
+    }
+    omrGrid.appendChild(colDiv);
+  }
+  updateProgress();
+}
+
+function selectAnswer(qNum, choice) {
+  userAnswers[qNum - 1] = choice;
+  activeQuestion = qNum < 45 ? qNum + 1 : 45;
+  renderOMR();
+}
+
+function updateProgress() {
+  const isReadingOnly = modeSelect.value === "reading";
+  const startIdx = isReadingOnly ? 17 : 0;
+  const total = isReadingOnly ? 28 : 45;
+  const filled = userAnswers.slice(startIdx).filter((v) => v !== null).length;
+  progressBadge.textContent = `${filled} / ${total} 문항 입력됨`;
+}
+
+// 채점 및 성적 분석 실행
+async function gradeAndGenerateReport() {
+  const studentName = document.getElementById("student-name").value.trim() || "미입력 학생";
+  const studentSchool = document.getElementById("student-school").value.trim() || "고등부";
+  const exam = exams[Number(examSelect.value)];
+  const isReadingOnly = modeSelect.value === "reading";
+  const startNum = isReadingOnly ? 18 : 1;
+
+  let rawScore = 0;
+  let maxScore = 0;
+  let pt2Correct = 0, pt2Total = 0;
+  let pt3Correct = 0, pt3Total = 0;
+
+  const typeStats = {};
+  const wrongList = [];
+
+  for (let q = startNum; q <= 45; q++) {
+    const idx = q - 1;
+    const is3Pt = exam.threePoints.includes(q);
+    const pt = is3Pt ? 3 : 2;
+    const type = getQuestionType(q);
+    const correctAns = exam.answers[idx];
+    const studentAns = userAnswers[idx];
+    const isCorrect = studentAns === correctAns;
+
+    maxScore += pt;
+    if (!typeStats[type]) typeStats[type] = { correct: 0, total: 0 };
+    typeStats[type].total += 1;
+
+    if (is3Pt) pt3Total++; else pt2Total++;
+
+    if (isCorrect) {
+      rawScore += pt;
+      typeStats[type].correct += 1;
+      if (is3Pt) pt3Correct++; else pt2Correct++;
+    } else {
+      wrongList.push({
+        qNum: q,
+        type,
+        pt,
+        studentAns: studentAns || "미표기",
+        correctAns,
+        tip: getDiagnosticTip(type)
+      });
+    }
+  }
+
+  const convScore = Math.round((rawScore / maxScore) * 100);
+  const estGrade = getEstimatedGrade(convScore);
+  const pt2Acc = pt2Total ? Math.round((pt2Correct / pt2Total) * 100) : 0;
+  const pt3Acc = pt3Total ? Math.round((pt3Correct / pt3Total) * 100) : 0;
+
+  // 유형별 정답률 계산 및 취약 유형 도출
+  const typeLabels = Object.keys(typeStats);
+  const typeAccuracies = typeLabels.map((t) =>
+    Math.round((typeStats[t].correct / typeStats[t].total) * 100)
+  );
+
+  const sortedWeak = typeLabels
+    .map((t, i) => ({ type: t, acc: typeAccuracies[i] }))
+    .sort((a, b) => a.acc - b.acc);
+
+  const weakTopText = sortedWeak[0] ? `${sortedWeak[0].type} (${sortedWeak[0].acc}%)` : "없음";
+
+  const reportData = {
+    studentName,
+    studentSchool,
+    examTitle: exam.title,
+    mode: isReadingOnly ? "독해(18~45)" : "전체(1~45)",
+    rawScore,
+    maxScore,
+    convScore,
+    estGrade,
+    pt2Acc,
+    pt3Acc,
+    weakTopText,
+    typeLabels,
+    typeAccuracies,
+    wrongList,
+    comment: generateAutoComment(studentName, convScore, estGrade, sortedWeak, pt3Acc),
+    createdAtText: new Date().toLocaleString("ko-KR")
+  };
+
+  renderReportUI(reportData);
+  await saveSubmissionToDB(reportData);
+}
+
+function getEstimatedGrade(score) {
+  if (score >= 90) return 1;
+  if (score >= 80) return 2;
+  if (score >= 70) return 3;
+  if (score >= 60) return 4;
+  if (score >= 50) return 5;
+  if (score >= 40) return 6;
+  return 7;
+}
+
+function getDiagnosticTip(type) {
+  const tips = {
+    "듣기/말하기": "핵심 키워드 메모 습관 및 화자 의도 파악 훈련 필요",
+    "대의파악(목적·주제·제목)": "첫 문장과 역접(However) 이후 주제문 구조독해 점검",
+    "내용일치/실용문": "선지와 본문 일대일 대조 시 세부 조건 누락 주의",
+    "어법": "동사/준동사 구분, 관계사절 구조 분석 집중 복습",
+    "어휘": "문맥상 반의어 함정 및 글의 논리 흐름 파악 연습",
+    "빈칸추론": "빈칸 문장의 타겟 설정 후 지문 내 재진술(Paraphrasing) 단서 찾기",
+    "무관한 문장": "1번 선지 앞 주제문 고정 후 중심 소재 이탈 여부 확인",
+    "글의 순서": "지시어(this/such), 연결어, 관사(a -> the) 단서 연결 훈련",
+    "문장 삽입": "주어진 문장의 논리적 단절 지점 및 지시어 앞뒤 호응 확인",
+    "요약문 완성": "요약문 먼저 읽고 본문에서 대응되는 A, B 단서 매칭",
+    "장문독해(41~45)": "시간 배분 관리 및 지칭 대상 표시 습관화"
+  };
+  return tips[type] || "오답 선지 매력도 분석 및 구문 정밀 해석 복습";
+}
+
+function generateAutoComment(name, score, grade, sortedWeak, pt3Acc) {
+  const weak1 = sortedWeak[0]?.type || "주요 유형";
+  const weak2 = sortedWeak[1]?.type || "고난도 유형";
+  return `${name} 학생의 이번 모의고사 환산 점수는 ${score}점(예상 ${grade}등급)입니다. ` +
+    `데이터 분석 결과 [${weak1}] 및 [${weak2}] 영역에서 집중적인 감점이 발생했습니다. ` +
+    `3점 고난도 문항 정답률은 ${pt3Acc}%로, 다음 시험까지 1) 오답 문항의 핵심 구문 직독직해 노트 작성, ` +
+    `2) ${weak1} 유형 기출 15문항 집중 풀이 및 근거 문장 밑줄 훈련을 최우선 과제로 진행하겠습니다.`;
+}
+
+function renderReportUI(data) {
+  const resSec = document.getElementById("result-section");
+  resSec.classList.remove("hidden");
+
+  document.getElementById("rep-exam-title").textContent = data.examTitle;
+  document.getElementById("rep-student-info").textContent =
+    `학생명: ${data.studentName} (${data.studentSchool}) | 응시모드: ${data.mode} | 일시: ${data.createdAtText}`;
+  document.getElementById("rep-grade-badge").textContent = `${data.estGrade}등급`;
+  document.getElementById("rep-raw-score").textContent = `${data.rawScore} / ${data.maxScore}점`;
+  document.getElementById("rep-conv-score").textContent = `${data.convScore}점`;
+  document.getElementById("rep-point-acc").textContent = `2점 ${data.pt2Acc}% / 3점 ${data.pt3Acc}%`;
+  document.getElementById("rep-weak-top").textContent = data.weakTopText;
+  document.getElementById("rep-teacher-comment").textContent = data.comment;
+
+  // 오답 테이블 렌더링
+  const tbody = document.getElementById("wrong-table-body");
+  if (data.wrongList.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="px-4 py-6 text-center font-bold text-blue-700">만점입니다! 틀린 문항이 없습니다 🎉</td></tr>`;
+  } else {
+    tbody.innerHTML = data.wrongList
+      .map(
+        (w) => `
+      <tr>
+        <td class="px-3 py-2 font-bold text-slate-900">${w.qNum}번</td>
+        <td class="px-3 py-2 text-slate-700">${w.type}</td>
+        <td class="px-3 py-2 font-semibold ${w.pt === 3 ? "text-rose-600" : "text-slate-600"}">${w.pt}점</td>
+        <td class="px-3 py-2 font-bold text-rose-600">${w.studentAns}</td>
+        <td class="px-3 py-2 font-bold text-blue-700">${w.correctAns}</td>
+        <td class="px-3 py-2 text-slate-600">${w.tip}</td>
+      </tr>`
+      )
+      .join("");
+  }
+
+  // 차트 렌더링
+  const ctx = document.getElementById("type-chart").getContext("2d");
+  if (chartInstance) chartInstance.destroy();
+  chartInstance = new Chart(ctx, {
+    type: "bar",
+    data: {
+      labels: data.typeLabels,
+      datasets: [{
+        label: "정답률(%)",
+        data: data.typeAccuracies,
+        backgroundColor: data.typeAccuracies.map((v) => (v < 60 ? "#e11d48" : "#1d4ed8")),
+        borderRadius: 6
+      }]
+    },
+    options: {
+      indexAxis: "y",
+      scales: { x: { min: 0, max: 100 } },
+      plugins: { legend: { display: false } }
+    }
+  });
+
+  resSec.scrollIntoView({ behavior: "smooth" });
+}
+
+// Firestore 및 로컬 저장소 동시 저장
+async function saveSubmissionToDB(reportData) {
+  const localList = JSON.parse(localStorage.getItem("ray_mock_submissions") || "[]");
+  localList.unshift(reportData);
+  localStorage.setItem("ray_mock_submissions", JSON.stringify(localList));
+
+  if (!db) return;
+  try {
+    await addDoc(collection(db, "mock_submissions"), {
+      ...reportData,
+      timestamp: serverTimestamp()
+    });
+  } catch (e) {
+    console.error("Firestore 저장 오류:", e);
+  }
+}
+
+// ==================== 관리자 모드 로직 ====================
+async function openAdminDashboard() {
+  const pw = prompt("선생님 관리자 비밀번호를 입력하세요:");
+  if (pw !== ADMIN_PASSWORD) {
+    alert("비밀번호가 일치하지 않습니다.");
+    return;
+  }
+  document.getElementById("student-view").classList.add("hidden");
+  document.getElementById("admin-view").classList.remove("hidden");
+  await loadAdminSubmissions();
+}
+
+async function loadAdminSubmissions() {
+  let list = [];
+  if (db) {
+    try {
+      const q = query(collection(db, "mock_submissions"), orderBy("timestamp", "desc"));
+      const snap = await getDocs(q);
+      snap.forEach((d) => list.push({ docId: d.id, ...d.data() }));
+    } catch (e) {
+      console.warn("DB 조회 실패, 로컬 데이터 표시:", e);
+    }
+  }
+  if (list.length === 0) {
+    list = JSON.parse(localStorage.getItem("ray_mock_submissions") || "[]");
+  }
+  cachedSubmissions = list;
+
+  // 통계 계산
+  document.getElementById("adm-total-count").textContent = `${list.length}명`;
+  const avg = list.length
+    ? Math.round(list.reduce((acc, cur) => acc + cur.convScore, 0) / list.length)
+    : 0;
+  document.getElementById("adm-avg-score").textContent = `${avg}점`;
+
+  // 최다 오답 문항 집계
+  const wrongCounts = {};
+  list.forEach((sub) => {
+    (sub.wrongList || []).forEach((w) => {
+      wrongCounts[w.qNum] = (wrongCounts[w.qNum] || 0) + 1;
+    });
+  });
+  const top3 = Object.entries(wrongCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([q, cnt]) => `${q}번(${cnt}명)`)
+    .join(", ");
+  document.getElementById("adm-top-wrong").textContent = top3 || "데이터 없음";
+
+  // 테이블 렌더링
+  const tbody = document.getElementById("admin-submissions-body");
+  tbody.innerHTML = list
+    .map(
+      (s, idx) => `
+    <tr class="hover:bg-blue-50/50">
+      <td class="px-4 py-3 text-slate-500">${s.createdAtText || "-"}</td>
+      <td class="px-4 py-3 font-bold text-slate-900">${s.studentName}</td>
+      <td class="px-4 py-3">${s.studentSchool}</td>
+      <td class="px-4 py-3">${s.examTitle}</td>
+      <td class="px-4 py-3 font-semibold">${s.rawScore}/${s.maxScore}</td>
+      <td class="px-4 py-3 font-bold text-blue-700">${s.convScore}점</td>
+      <td class="px-4 py-3 font-bold">${s.estGrade}등급</td>
+      <td class="px-4 py-3 text-rose-600 font-semibold">${s.weakTopText}</td>
+      <td class="px-4 py-3 space-x-1">
+        <button data-idx="${idx}" class="view-rep-btn bg-blue-100 text-blue-800 font-bold px-2.5 py-1 rounded">리포트</button>
+        ${s.docId ? `<button data-doc="${s.docId}" class="del-sub-btn bg-rose-100 text-rose-700 font-bold px-2 py-1 rounded">삭제</button>` : ""}
+      </td>
+    </tr>`
+    )
+    .join("");
+
+  // 개별 리포트 열기 이벤트
+  document.querySelectorAll(".view-rep-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const target = cachedSubmissions[Number(btn.dataset.idx)];
+      document.getElementById("admin-view").classList.add("hidden");
+      document.getElementById("student-view").classList.remove("hidden");
+      renderReportUI(target);
+    };
+  });
+
+  // 삭제 이벤트
+  document.querySelectorAll(".del-sub-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm("해당 학생의 성적 기록을 삭제할까요?")) return;
+      await deleteDoc(doc(db, "mock_submissions", btn.dataset.doc));
+      await loadAdminSubmissions();
+    };
+  });
+}
+
+// 새 시험지 정답표 저장
+async function saveNewExam() {
+  const title = document.getElementById("new-exam-title").value.trim();
+  const ansStr = document.getElementById("new-exam-answers").value.replace(/\s+/g, "");
+  const ptsStr = document.getElementById("new-exam-3pts").value;
+
+  if (!title || ansStr.length !== 45 || !/^[1-5]{45}$/.test(ansStr)) {
+    alert("시험지 이름과 1~5 사이의 숫자 45자리 정답을 정확히 입력하세요.");
+    return;
+  }
+
+  const answers = ansStr.split("").map(Number);
+  const threePoints = ptsStr.split(",").map((n) => Number(n.trim())).filter(Boolean);
+  const newExam = { title, answers, threePoints };
+
+  if (db) {
+    await addDoc(collection(db, "mock_exams"), newExam);
+  }
+  exams.push(newExam);
+  renderExamSelect();
+  alert("새 시험지 정답표가 등록되었습니다!");
+}
+
+// CSV 엑셀 내보내기
+function exportCSV() {
+  if (cachedSubmissions.length === 0) return alert("내보낼 데이터가 없습니다.");
+  const header = ["제출일시", "학생명", "학년", "시험명", "원점수", "만점", "환산점수", "예상등급", "최약유형"];
+  const rows = cachedSubmissions.map((s) => [
+    `"${s.createdAtText}"`, `"${s.studentName}"`, `"${s.studentSchool}"`,
+    `"${s.examTitle}"`, s.rawScore, s.maxScore, s.convScore, s.estGrade, `"${s.weakTopText}"`
+  ]);
+  const csvContent = "\uFEFF" + [header.join(","), ...rows.map((r) => r.join(","))].join("\n");
+  const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = `모의고사_성적현황_${new Date().toISOString().slice(0, 10)}.csv`;
+  link.click();
+}
+
+// 이벤트 바인딩
+function bindEvents() {
+  modeSelect.onchange = renderOMR;
+
+  // 키보드 숫자 1~5 빠른 입력 지원
+  document.addEventListener("keydown", (e) => {
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+    if (document.activeElement.isContentEditable) return;
+    if (["1", "2", "3", "4", "5"].includes(e.key)) {
+      selectAnswer(activeQuestion, Number(e.key));
+    }
+  });
+
+  document.getElementById("submit-grade-btn").onclick = gradeAndGenerateReport;
+  document.getElementById("reset-omr-btn").onclick = () => {
+    userAnswers = Array(45).fill(null);
+    activeQuestion = modeSelect.value === "reading" ? 18 : 1;
+    renderOMR();
+  };
+
+  // 샘플 채우기 (상위권/중위권)
+  document.getElementById("fill-sample-high").onclick = () => {
+    const base = [...exams[Number(examSelect.value)].answers];
+    base[32] = (base[32] % 5) + 1; // 33번 오답
+    base[33] = (base[33] % 5) + 1; // 34번 오답
+    userAnswers = base;
+    renderOMR();
+  };
+  document.getElementById("fill-sample-mid").onclick = () => {
+    const base = [...exams[Number(examSelect.value)].answers];
+    [20, 28, 29, 31, 32, 33, 36, 37, 38, 41].forEach((idx) => {
+      base[idx] = (base[idx] % 5) + 1;
+    });
+    userAnswers = base;
+    renderOMR();
+  };
+
+  // 탭 전환
+  document.getElementById("tab-student-btn").onclick = () => {
+    document.getElementById("admin-view").classList.add("hidden");
+    document.getElementById("student-view").classList.remove("hidden");
+  };
+  document.getElementById("tab-admin-btn").onclick = openAdminDashboard;
+  document.getElementById("refresh-admin-btn").onclick = loadAdminSubmissions;
+  document.getElementById("save-new-exam-btn").onclick = saveNewExam;
+  document.getElementById("export-csv-btn").onclick = exportCSV;
+}
+
+init();
