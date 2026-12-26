@@ -38,6 +38,7 @@ let activeQuestion = 1;
 let chartInstance = null;
 let trendChartInstance = null;
 let cachedSubmissions = [];
+let customQuestions = []; // 직접 선택된 문항 번호 배열
 
 // DOM 요소 참조
 const omrGrid = document.getElementById("omr-grid");
@@ -71,12 +72,42 @@ function renderExamSelect() {
     .map((ex, idx) => `<option value="${idx}">${ex.title}</option>`)
     .join("");
 }
+// 문자열(예: "18-24, 29, 31-34")을 정렬된 문항 번호 배열로 변환
+function parseCustomQuestions(str) {
+  const result = new Set();
+  str.split(",").forEach((part) => {
+    const trimmed = part.trim();
+    if (!trimmed) return;
+    if (trimmed.includes("-")) {
+      const [s, e] = trimmed.split("-").map((n) => Number(n.trim()));
+      if (!isNaN(s) && !isNaN(e)) {
+        const start = Math.max(1, Math.min(s, e));
+        const end = Math.min(45, Math.max(s, e));
+        for (let i = start; i <= end; i++) result.add(i);
+      }
+    } else {
+      const num = Number(trimmed);
+      if (!isNaN(num) && num >= 1 && num <= 45) result.add(num);
+    }
+  });
+  return Array.from(result).sort((a, b) => a - b);
+}
 
+// 현재 모드에서 활성화할 문항 번호 배열 반환
+function getTargetQuestions() {
+  if (modeSelect.value === "reading") {
+    return Array.from({ length: 28 }, (_, i) => i + 18);
+  }
+  if (modeSelect.value === "custom") {
+    return customQuestions;
+  }
+  return Array.from({ length: 45 }, (_, i) => i + 1);
+}
 // OMR 5열 그리드 렌더링
 function renderOMR() {
   omrGrid.innerHTML = "";
-  const isReadingOnly = modeSelect.value === "reading";
-  const startNum = isReadingOnly ? 18 : 1;
+  const targetQs = getTargetQuestions();
+  const targetSet = new Set(targetQs);
 
   for (let col = 0; col < 5; col++) {
     const colDiv = document.createElement("div");
@@ -84,11 +115,11 @@ function renderOMR() {
 
     for (let row = 1; row <= 9; row++) {
       const qNum = col * 9 + row;
-      const disabled = qNum < startNum;
+      const disabled = !targetSet.has(qNum);
       const rowDiv = document.createElement("div");
       rowDiv.className = `omr-row flex items-center justify-between px-2 py-1 ${
         qNum === activeQuestion && !disabled ? "active-row" : ""
-      } ${disabled ? "opacity-30 pointer-events-none" : ""}`;
+      } ${disabled ? "opacity-25 pointer-events-none" : ""}`;
       rowDiv.dataset.q = qNum;
 
       const numLabel = document.createElement("span");
@@ -118,17 +149,33 @@ function renderOMR() {
 
 function selectAnswer(qNum, choice) {
   userAnswers[qNum - 1] = choice;
-  activeQuestion = qNum < 45 ? qNum + 1 : 45;
+  const targetQs = getTargetQuestions();
+  const curIdx = targetQs.indexOf(qNum);
+  // 선택한 문항 중 다음 문항으로 자동 이동
+  if (curIdx !== -1 && curIdx < targetQs.length - 1) {
+    activeQuestion = targetQs[curIdx + 1];
+  }
   renderOMR();
 }
 
 function updateProgress() {
-  const isReadingOnly = modeSelect.value === "reading";
-  const startIdx = isReadingOnly ? 17 : 0;
-  const total = isReadingOnly ? 28 : 45;
-  const filled = userAnswers.slice(startIdx).filter((v) => v !== null).length;
-  progressBadge.textContent = `${filled} / ${total} 문항 입력됨`;
-}
+  const targetQs = getTargetQuestions();
+  if (targetQs.length === 0) {
+    alert("선택된 문항이 없습니다. 문항 번호를 입력하고 [적용]을 눌러주세요.");
+    return;
+  }
+
+  let rawScore = 0;
+  let maxScore = 0;
+  let pt2Correct = 0, pt2Total = 0;
+  let pt3Correct = 0, pt3Total = 0;
+
+  const typeStats = {};
+  const wrongList = [];
+
+  for (const q of targetQs) {
+    const idx = q - 1;
+    // (기존 for문 안의 코드와 동일)
 
 // 채점 및 성적 분석 실행
 async function gradeAndGenerateReport() {
@@ -198,7 +245,12 @@ async function gradeAndGenerateReport() {
     studentName,
     studentSchool,
     examTitle: exam.title,
-    mode: isReadingOnly ? "독해(18~45)" : "전체(1~45)",
+    mode:
+      modeSelect.value === "reading"
+        ? "독해(18~45)"
+        : modeSelect.value === "custom"
+        ? `선택(${targetQs.length}문항)`
+        : "전체(1~45)",
     rawScore,
     maxScore,
     convScore,
@@ -637,7 +689,41 @@ function exportCSV() {
 
 // 이벤트 바인딩
 function bindEvents() {
-  modeSelect.onchange = renderOMR;
+  modeSelect.onchange = () => {
+    const box = document.getElementById("custom-range-box");
+    if (modeSelect.value === "custom") {
+      box.classList.remove("hidden");
+      if (customQuestions.length === 0) {
+        const inputVal = document.getElementById("custom-q-input").value;
+        customQuestions = parseCustomQuestions(inputVal);
+      }
+      if (customQuestions.length > 0) activeQuestion = customQuestions[0];
+    } else {
+      box.classList.add("hidden");
+      activeQuestion = modeSelect.value === "reading" ? 18 : 1;
+    }
+    renderOMR();
+  };
+
+  document.getElementById("apply-custom-q-btn").onclick = () => {
+    const inputVal = document.getElementById("custom-q-input").value;
+    customQuestions = parseCustomQuestions(inputVal);
+    const summary = document.getElementById("custom-q-summary");
+    if (customQuestions.length === 0) {
+      summary.textContent = "올바른 문항 번호(1~45)를 입력해주세요. 예: 18-24, 29, 31-34";
+    } else {
+      summary.textContent = `선택 완료: 총 ${customQuestions.length}문항 (${customQuestions.join(", ")}번)`;
+      activeQuestion = customQuestions[0];
+    }
+    renderOMR();
+  };
+
+  document.querySelectorAll(".quick-q-btn").forEach((btn) => {
+    btn.onclick = () => {
+      document.getElementById("custom-q-input").value = btn.dataset.range;
+      document.getElementById("apply-custom-q-btn").click();
+    };
+  });
 
   // 키보드 숫자 1~5 빠른 입력 지원
   document.addEventListener("keydown", (e) => {
