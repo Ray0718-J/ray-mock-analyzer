@@ -352,10 +352,12 @@ function renderReportUI(data) {
       }]
     },
     options: {
-      indexAxis: "y",
-      scales: { x: { min: 0, max: 100 } },
-      plugins: { legend: { display: false } }
-    }
+    responsive: true,
+    maintainAspectRatio: false,
+    indexAxis: "y",
+    scales: { x: { min: 0, max: 100 } },
+    plugins: { legend: { display: false } }
+  }
   });
 
   resSec.scrollIntoView({ behavior: "smooth" });
