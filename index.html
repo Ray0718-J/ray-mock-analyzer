@@ -177,21 +177,23 @@
         </div>
 
         <!-- 차트 및 유형별 진단 -->
-        <div class="grid grid-cols-1 gap-6 items-center">
-          <div class="bg-white border border-slate-200 rounded-xl p-4">
-            <h4 class="text-sm font-bold text-slate-800 mb-3">문항 유형별 정답률 (%)</h4>
-            <canvas id="type-chart" height="210"></canvas>
-          </div>
-          <div class="space-y-4">
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+          <div class="lg:col-span-1 bg-white border border-slate-200 rounded-xl p-4">
+    <h4 class="text-sm font-bold text-slate-800 mb-3">문항 유형별 정답률 (%)</h4>
+    <div class="h-48">
+      <canvas id="type-chart"></canvas>
+    </div>
+  </div>
+          <div class="hidden space-y-4">
             <div class="hidden bg-blue-50/70 border border-blue-200 rounded-xl p-4">
               <h4 class="text-sm font-bold text-blue-950 mb-2">📌 선생님의 맞춤형 학습 처방전 (클릭하여 수정 가능)</h4>
               <div id="rep-teacher-comment" contenteditable="true" class="text-sm text-slate-700 leading-relaxed bg-white p-3 rounded-lg border border-blue-100 min-h-[120px] focus:outline-none focus:ring-2 focus:ring-blue-500"></div>
             </div>
           </div>
-        </div>
+        
 
         <!-- 오답 문항 상세 테이블 -->
-        <div>
+        <div class="lg:col-span-2">
           <h4 class="text-sm font-bold text-slate-800 mb-2">오답 문항 상세 분석</h4>
           <div class="overflow-x-auto border border-slate-200 rounded-xl">
             <table class="w-full text-xs text-left">
