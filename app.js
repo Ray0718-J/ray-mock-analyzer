@@ -1,7 +1,7 @@
 // app.js
 import { db, ADMIN_PASSWORD } from "./firebase-config.js";
 import {
-  collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, serverTimestamp
+  collection, addDoc, getDocs, deleteDoc, updateDoc, doc, query, orderBy, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 // 수능/모의고사 표준 문항 유형 매핑 (1~45번)
@@ -60,7 +60,7 @@ async function loadCustomExams() {
   try {
     const snap = await getDocs(collection(db, "mock_exams"));
     snap.forEach((d) => {
-      exams.push({ id: d.id, ...d.data() });
+      exams.push({ id: d.id, docId: d.id, ...d.data() });
     });
   } catch (e) {
     console.warn("시험지 로드 실패:", e);
@@ -382,6 +382,8 @@ async function openAdminDashboard() {
   document.getElementById("student-view").classList.add("hidden");
   document.getElementById("admin-view").classList.remove("hidden");
   await loadAdminSubmissions();
+  await loadAdminSubmissions();
+  renderAdminExamList();
 }
 
 async function loadAdminSubmissions() {
@@ -662,7 +664,138 @@ async function saveNewExam() {
   renderExamSelect();
   alert("새 시험지 정답표가 등록되었습니다!");
 }
+// 등록된 시험지 목록 및 정답표 렌더링 (수정/삭제 포함)
+function renderAdminExamList() {
+  const container = document.getElementById("admin-exams-list");
+  if (!container) return;
 
+  if (exams.length === 0) {
+    container.innerHTML = `<p class="text-sm text-slate-400 text-center py-6">등록된 시험지가 없습니다.</p>`;
+    return;
+  }
+
+  container.innerHTML = exams
+    .map((ex, idx) => {
+      const isDefault = !ex.docId;
+      return `
+        <div class="border border-slate-200 rounded-xl p-4 bg-slate-50/70 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-bold px-2 py-0.5 rounded ${
+                isDefault ? "bg-slate-200 text-slate-600" : "bg-blue-100 text-blue-700"
+              }">
+                ${isDefault ? "기본 내장" : "Firebase 저장"}
+              </span>
+              <span class="font-bold text-slate-800 text-sm">${ex.title}</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              ${
+                isDefault
+                  ? `<span class="text-[11px] text-slate-400">기본 시험지 수정/삭제 불가</span>`
+                  : `
+                    <button type="button" data-idx="${idx}" class="edit-exam-btn bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold px-3 py-1 rounded-lg">수정</button>
+                    <button type="button" data-doc="${ex.docId}" data-title="${ex.title}" class="delete-exam-btn bg-rose-500 hover:bg-rose-600 text-white text-xs font-bold px-3 py-1 rounded-lg">삭제</button>
+                  `
+              }
+            </div>
+          </div>
+
+          <div class="text-xs bg-white border border-slate-200 rounded-lg p-2.5 space-y-1">
+            <div class="flex gap-2">
+              <span class="font-bold text-slate-500 shrink-0 w-16">3점 문항:</span>
+              <span class="font-mono text-rose-600 font-semibold">${(ex.threePoints || []).join(", ") || "없음"}</span>
+            </div>
+            <div class="flex gap-2">
+              <span class="font-bold text-slate-500 shrink-0 w-16">정답(1~45):</span>
+              <span class="font-mono text-slate-700 break-all leading-relaxed">${(ex.answers || [])
+                .map((ans, i) => `${i + 1}:${ans}`)
+                .join("  ")}</span>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  container.querySelectorAll(".edit-exam-btn").forEach((btn) => {
+    btn.onclick = () => editExamPrompt(Number(btn.dataset.idx));
+  });
+
+  container.querySelectorAll(".delete-exam-btn").forEach((btn) => {
+    btn.onclick = () => deleteSavedExam(btn.dataset.doc, btn.dataset.title);
+  });
+}
+
+// 시험지 수정
+async function editExamPrompt(idx) {
+  const target = exams[idx];
+  if (!target || !target.docId) return;
+
+  const newTitle = prompt("시험지 이름을 입력하세요:", target.title);
+  if (newTitle === null) return;
+
+  const curAnswersStr = (target.answers || []).join("");
+  const newAnswersStr = prompt(
+    "1~45번 정답 45자리를 숫자(1~5)로 연속 입력하세요:\n(현재 길이: " + curAnswersStr.length + "자리)",
+    curAnswersStr
+  );
+  if (newAnswersStr === null) return;
+
+  const cleanAnswers = newAnswersStr.replace(/[^1-5]/g, "");
+  if (cleanAnswers.length !== 45) {
+    alert(`정답은 1~5 숫자 45개여야 합니다. (현재 입력: ${cleanAnswers.length}개)`);
+    return;
+  }
+
+  const curThreeStr = (target.threePoints || []).join(",");
+  const newThreeStr = prompt(
+    "3점 문항 번호를 쉼표로 구분해 입력하세요 (예: 12,15,21,29,33,34):",
+    curThreeStr
+  );
+  if (newThreeStr === null) return;
+
+  const newAnswers = cleanAnswers.split("").map(Number);
+  const newThreePoints = newThreeStr
+    .split(",")
+    .map((n) => Number(n.trim()))
+    .filter((n) => !isNaN(n) && n >= 1 && n <= 45);
+
+  const updated = {
+    title: newTitle.trim() || target.title,
+    answers: newAnswers,
+    threePoints: newThreePoints,
+  };
+
+  try {
+    if (db) {
+      await updateDoc(doc(db, "mock_exams", target.docId), updated);
+    }
+    exams[idx] = { ...target, ...updated };
+    renderExamSelect();
+    renderAdminExamList();
+    alert("시험지 정보가 수정되었습니다!");
+  } catch (e) {
+    console.error("시험지 수정 실패:", e);
+    alert("수정 중 오류가 발생했습니다. 콘솔을 확인해 주세요.");
+  }
+}
+
+// 시험지 삭제
+async function deleteSavedExam(docId, title) {
+  if (!confirm(`"${title}" 시험지를 정말 삭제할까요?\n(삭제하면 복구할 수 없습니다.)`)) return;
+  try {
+    if (db) {
+      await deleteDoc(doc(db, "mock_exams", docId));
+    }
+    exams = exams.filter((e) => e.docId !== docId);
+    renderExamSelect();
+    renderAdminExamList();
+    alert("시험지가 삭제되었습니다.");
+  } catch (e) {
+    console.error("시험지 삭제 실패:", e);
+    alert("삭제 중 오류가 발생했습니다.");
+  }
+}
 // CSV 엑셀 내보내기
 function exportCSV() {
   if (cachedSubmissions.length === 0) return alert("내보낼 데이터가 없습니다.");
@@ -681,6 +814,12 @@ function exportCSV() {
 
 // 이벤트 바인딩
 function bindEvents() {
+  document.getElementById("refresh-exams-btn").onclick = async () => {
+    exams = [...DEFAULT_EXAMS];
+    await loadCustomExams();
+    renderExamSelect();
+    renderAdminExamList();
+  };
   modeSelect.onchange = () => {
     const box = document.getElementById("custom-range-box");
     if (modeSelect.value === "custom") {
