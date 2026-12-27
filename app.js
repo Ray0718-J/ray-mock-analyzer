@@ -205,13 +205,19 @@ async function gradeAndGenerateReport() {
       typeStats[type].correct += 1;
       if (is3Pt) pt3Correct++; else pt2Correct++;
     } else {
+      // (기존 코드) 오답일 때 if (studentAns !== correctAns) { ... } 내부
+    const analysisObj = exam.distractorAnalysis?.[String(q)]?.weaknesses?.[String(studentAns)];
+
+  
       wrongList.push({
         qNum: q,
         type,
         pt,
         studentAns: studentAns || "미표기",
         correctAns,
-        tip: getDiagnosticTip(type)
+        tip: analysisObj
+        ? `[${analysisObj.tag}] ${analysisObj.desc}`
+        : getDiagnosticTip(type),
       });
     }
   }
