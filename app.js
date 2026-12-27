@@ -160,6 +160,18 @@ function selectAnswer(qNum, choice) {
 
 function updateProgress() {
   const targetQs = getTargetQuestions();
+  const filled = targetQs.filter((q) => userAnswers[q - 1] !== null).length;
+  progressBadge.textContent = `${filled} / ${targetQs.length} 문항 입력됨`;
+}
+
+// 채점 및 성적 분석 실행
+async function gradeAndGenerateReport() {
+
+
+  const studentName = document.getElementById("student-name").value.trim() || "미입력 학생";
+  const studentSchool = document.getElementById("student-school").value.trim() || "고등부";
+  const exam = exams[Number(examSelect.value)];
+  const targetQs = getTargetQuestions();
   if (targetQs.length === 0) {
     alert("선택된 문항이 없습니다. 문항 번호를 입력하고 [적용]을 눌러주세요.");
     return;
@@ -174,26 +186,6 @@ function updateProgress() {
   const wrongList = [];
 
   for (const q of targetQs) {
-    const idx = q - 1;
-    // (기존 for문 안의 코드와 동일)
-
-// 채점 및 성적 분석 실행
-async function gradeAndGenerateReport() {
-  const studentName = document.getElementById("student-name").value.trim() || "미입력 학생";
-  const studentSchool = document.getElementById("student-school").value.trim() || "고등부";
-  const exam = exams[Number(examSelect.value)];
-  const isReadingOnly = modeSelect.value === "reading";
-  const startNum = isReadingOnly ? 18 : 1;
-
-  let rawScore = 0;
-  let maxScore = 0;
-  let pt2Correct = 0, pt2Total = 0;
-  let pt3Correct = 0, pt3Total = 0;
-
-  const typeStats = {};
-  const wrongList = [];
-
-  for (let q = startNum; q <= 45; q++) {
     const idx = q - 1;
     const is3Pt = exam.threePoints.includes(q);
     const pt = is3Pt ? 3 : 2;
