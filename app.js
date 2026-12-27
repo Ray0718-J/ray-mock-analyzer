@@ -820,6 +820,35 @@ function bindEvents() {
     renderExamSelect();
     renderAdminExamList();
   };
+  // 오답 선지 분석 데이터(JSON) Firestore 저장
+  const saveDistractorBtn = document.getElementById("saveDistractorBtn");
+  if (saveDistractorBtn) {
+    saveDistractorBtn.onclick = async () => {
+      const examId = document.getElementById("analysisExamIdInput").value.trim();
+      const rawJson = document.getElementById("distractorJsonInput").value.trim();
+
+      if (!examId || !rawJson) {
+        alert("문서 ID와 JSON 데이터를 모두 입력해 주세요.");
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(rawJson);
+        const analysisData = parsed.distractorAnalysis || parsed;
+
+        const examRef = doc(db, "mock_exams", examId);
+        await updateDoc(examRef, {
+          distractorAnalysis: analysisData,
+        });
+
+        alert("오답 선지 분석 데이터가 Firestore에 성공적으로 저장되었습니다!");
+        document.getElementById("distractorJsonInput").value = "";
+      } catch (err) {
+        console.error("오답 분석 데이터 저장 오류:", err);
+        alert("저장 실패: JSON 형식이 올바른지 또는 문서 ID가 맞는지 확인해 주세요.");
+      }
+    };
+  }
   modeSelect.onchange = () => {
     const box = document.getElementById("custom-range-box");
     if (modeSelect.value === "custom") {
