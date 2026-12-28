@@ -409,7 +409,7 @@ async function loadAdminSubmissions() {
     list = JSON.parse(localStorage.getItem("ray_mock_submissions") || "[]");
   }
   cachedSubmissions = list;
-
+  populateAdminReportSwitch(list);
   // 통계 계산
   document.getElementById("adm-total-count").textContent = `${list.length}명`;
   const avg = list.length
@@ -938,6 +938,38 @@ function bindEvents() {
   document.getElementById("trend-student-select").onchange = (e) => {
     renderStudentTrend(e.target.value);
   };
+  const repAdminSwitch = document.getElementById("rep-admin-switch");
+  if (repAdminSwitch) {
+    repAdminSwitch.onchange = () => {
+      const idx = repAdminSwitch.value;
+      if (idx === "" || !window.__adminSubmissions) return;
+
+      const selected = window.__adminSubmissions[Number(idx)];
+      if (!selected) return;
+
+      if (typeof renderReportUI === "function") {
+        renderReportUI(selected);
+      }
+    };
+  }
 }
 
 init();
+// 관리자 모드 리포트 전환용 드롭다운 채우기
+function populateAdminReportSwitch(submissions) {
+  const select = document.getElementById("rep-admin-switch");
+  if (!select || !Array.isArray(submissions)) return;
+
+  window.__adminSubmissions = submissions;
+
+  select.innerHTML =
+    `<option value="">학생 선택...</option>` +
+    submissions
+      .map((s, idx) => {
+        const name = s.studentName || s.name || "이름없음";
+        const school = s.studentSchool ? ` (${s.studentSchool})` : "";
+        const exam = s.examTitle || s.examName || "";
+        return `<option value="${idx}">${name}${school} - ${exam}</option>`;
+      })
+      .join("");
+}
